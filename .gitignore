@@ -1,0 +1,9 @@
+build/
+build-*/
+.cache/
+*.o
+*.obj
+*.exe
+*.log
+*.core
+core
