@@ -1,0 +1,17 @@
+{
+    "configurations": [
+        {
+            "name": "Win32",
+            "includePath": ["${workspaceFolder}/src"],
+            "browse": {
+                "path": ["${workspaceFolder}/src"]
+            }
+        },
+        {
+            "name": "Linux",
+            "compilerPath": "/usr/bin/c++",
+            "compileCommands": ["${workspaceFolder}/build/compile_commands.json"]
+        }
+    ],
+    "version": 4
+}

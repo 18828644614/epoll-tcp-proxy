@@ -1,63 +1,120 @@
 # 基于 epoll 的事件驱动 TCP 代理与负载均衡服务器
 
-使用 C++17、Linux Socket 和 epoll，完成一个可以可靠双向转发 TCP 字节流的代理服务器。在稳定转发的基础上，加入缓冲区背压、半关闭、超时回收和连接级负载均衡。
+项目目标：使用 C++17、Linux Socket 和 epoll，完成可靠双向转发，再逐步加入背压、半关闭、超时回收和连接级负载均衡。
 
-> 当前状态：项目规划与目录骨架已建立，网络代码尚未实现。文档中的源码布局和运行命令是后续实现目标。
+> 当前状态：阶段 1 代码已实现。程序监听 `127.0.0.1:8000`，使用非阻塞 Socket 和 epoll LT，接入客户端后打印信息并立即关闭。阶段 2 开始连接后端与转发数据。
+
+## 构建和启动
+
+在 Linux 环境的项目根目录执行，需要 G++、CMake 和 Make：
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build -j
+./build/epoll_tcp_proxy
+```
+
+Windows 用户先进入 WSL，再切换到项目目录：
+
+```bash
+cd /mnt/e/MarkDown/epoll-tcp-proxy
+```
+
+启动后输出：
+
+```text
+[listen] 127.0.0.1:8000 (epoll LT, accept and close)
+```
+
+另开终端执行下面的 Python 命令，连接后应收到 EOF，即输出 `b''`：
+
+```bash
+python3 -c "import socket; s = socket.create_connection(('127.0.0.1', 8000)); print(repr(s.recv(1))); s.close()"
+```
+
+服务端打印 `[accept]` 和 `[close]`，然后继续等待连接。使用 Ctrl+C 结束程序。
+
+## VS Code 跳转到定义
+
+在 VS Code 中打开项目根目录并启用 Microsoft **C/C++** 扩展（`ms-vscode.cpptools`）。打开 `src/main.cpp`，在 `server.run()` 的 `run` 上按 `Ctrl+左键` 或 `F12`，即可跳到 `src/proxy_server.cpp` 中的 `ProxyServer::run()`。如果项目启动时已经打开，可以执行 `Developer: Reload Window` 重新加载配置。
+
+要索引 `<sys/epoll.h>` 等 Linux 系统头文件，在 Windows 的 VS Code 中启用 WSL 扩展并执行 `WSL: Reopen Folder in WSL`，再为 WSL 安装 C/C++ 扩展。然后在 Linux 终端的项目根目录执行以下命令，生成 `build/compile_commands.json`。
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+```
+
+## 阶段 1 验证
+
+停止手动启动的服务器后，在项目根目录执行：
+
+```bash
+python3 tests/stage1_smoke.py
+```
+
+脚本验证接入后关闭、64 次分批并发连接、文件描述符回收、端口冲突、空闲 CPU 和退出后重启。测试需要 Python 3、Linux `/proc`，并使用 `127.0.0.1:8000`。
+
+已在 Ubuntu 24.04.1 / WSL1、G++ 13.3.0、CMake 3.28.3 下完成构建和检查，详见 [测试记录](tests/REPORT.md)。
+
+**当前环境限制：** 本机 WSL1 可复现设置 SO_REUSEADDR 后同地址重复监听，因此端口冲突测试标记为 SKIP，仍需在标准 Linux 或 WSL2 上复核。脚本只有在检测到 WSL1 且独立 Socket 探测复现异常时才跳过该项；其他环境仍严格检查绑定失败。
 
 ## 阅读顺序
 
-1. [项目大纲](docs/01-项目大纲.md)：了解目标、功能范围、阶段成果和验收要求。
-2. [项目框架](docs/02-项目框架.md)：了解三个核心模块、数据流、连接状态和事件处理规则。
-3. [实现步骤](docs/03-实现步骤.md)：按阶段编码，每完成一步就验证一步。
+1. [项目大纲](docs/01-项目大纲.md)：目标、功能范围和验收要求。
+2. [项目框架](docs/02-项目框架.md)：当前结构，以及阶段 2 的扩展方式。
+3. [实现步骤](docs/03-实现步骤.md)：按阶段编码与验收。
 
-## 简单框架
+## 当前代码框架
 
 ```text
 main
-  └── ProxyServer：epoll、监听、会话管理、后端选择、超时、统计
-        └── Session：一组客户端与后端连接、双向转发、背压、半关闭
-              └── Buffer × 2：两个方向尚未发送的数据
+  └── ProxyServer
+        ├── init_listener：创建、设置、绑定并监听 Socket
+        ├── init_epoll：创建 epoll，注册监听 Socket
+        ├── event_loop：等待事件并分发
+        ├── accept_clients：接入、记录并关闭客户端
+        └── close_resources：清理成员描述符
 ```
 
-保持一个线程、一个 epoll 实例。配置和后端信息先使用简单结构体，后续根据实际需求拆分模块。
+构造函数保存监听地址，run 初始化并进入事件循环，析构函数清理初始化失败或运行返回后持有的资源。阶段 1 未注册自定义退出信号处理，Ctrl+C 由默认信号行为终止进程并由系统回收描述符；优雅退出在阶段 6 完善。
 
-## 当前目录
+## 主要目录
 
 ```text
 epoll-tcp-proxy/
+├── CMakeLists.txt
 ├── README.md
+├── src/
+│   ├── main.cpp
+│   ├── proxy_server.h
+│   └── proxy_server.cpp
 ├── docs/
 │   ├── 01-项目大纲.md
 │   ├── 02-项目框架.md
 │   └── 03-实现步骤.md
-├── src/                  # 预留：C++ 源码
-├── config/               # 预留：配置示例
-├── tests/                # 预留：测试客户端、测试后端和报告
+├── tests/
+│   ├── stage1_smoke.py
+│   └── REPORT.md
+├── config/                  # 预留：后续配置示例
 └── .gitignore
 ```
 
-## 技术选择
+## 后续框架
 
-| 项目 | 选择 |
-|---|---|
-| 运行环境 | Linux，Windows 上可使用 Linux 虚拟机或 WSL2 环境 |
-| 语言 | C++17 |
-| 构建 | CMake，第一阶段创建 CMakeLists.txt |
-| 网络 | Linux TCP Socket，全部设置为非阻塞 |
-| 事件模型 | 单线程 epoll，先 LT，再选做 ET |
-| 存储 | 内存中保存会话、缓冲区和统计，无数据库 |
-| 日志 | 初期输出到终端，记录必要事件和错误原因 |
+保持一个线程、一个 epoll，阶段 2 引入 Session 和 Buffer：
 
-## 第一个里程碑
+```text
+ProxyServer：事件循环、会话管理、后端选择、超时、统计
+  └── Session：一组连接、双向转发、背压、半关闭
+        └── Buffer × 2：两个方向的待发送数据
+```
 
-代理监听 `127.0.0.1:8000`，转发到一个固定 Echo 后端 `127.0.0.1:9001`。多个客户端同时发送数据，都能收到内容完全一致的响应。
-
-先完成这一步，再依次加入连接关闭处理、背压、超时和多后端分配。
+阶段 2 的目标：将数据转发到固定 Echo 后端 `127.0.0.1:9001`，多个客户端都能收到内容完全一致的响应。
 
 ## 进度
 
 - [x] 建立项目目录、项目大纲、模块框架和实现步骤。
-- [ ] 阶段 1：搭建可构建的 Linux 工程。
+- [x] 阶段 1：最小工程代码与环境内验证，端口冲突验收待标准 Linux / WSL2 复核。
 - [ ] 阶段 2：完成单后端、LT 模式双向转发。
 - [ ] 阶段 3：完成半关闭、异常处理和资源回收。
 - [ ] 阶段 4：加入背压、容量限制和超时。
