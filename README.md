@@ -2,7 +2,7 @@
 
 项目目标：使用 C++17、Linux Socket 和 epoll，完成可靠双向转发，再逐步加入背压、半关闭、超时回收和连接级负载均衡。
 
-> 当前状态：已完成阶段 2.1 的 Buffer 和最小 Session，尚未接入转发流程。程序仍监听 `127.0.0.1:8000`，使用非阻塞 Socket 和 epoll LT，接入客户端后打印信息并立即关闭。
+> 当前状态：已完成阶段 2.2。代理监听 `127.0.0.1:8000`，为每个客户端非阻塞连接固定后端 `127.0.0.1:9001`，尚不转发数据。
 
 ## 构建和启动
 
@@ -23,16 +23,19 @@ cd /mnt/e/MarkDown/epoll-tcp-proxy
 启动后输出：
 
 ```text
-[listen] 127.0.0.1:8000 (epoll LT, accept and close)
+[listen] 127.0.0.1:8000 (epoll LT, upstream 127.0.0.1:9001)
 ```
 
-另开终端执行下面的 Python 命令，连接后应收到 EOF，即输出 `b''`：
+## 阶段 2.2 验证
+
+停止手动启动的代理和后端，确保 8000、9001 端口空闲。在 Linux 项目根目录执行：
 
 ```bash
-python3 -c "import socket; s = socket.create_connection(('127.0.0.1', 8000)); print(repr(s.recv(1))); s.close()"
+ctest --test-dir build --output-on-failure
+python3 tests/stage2_connect_smoke.py
 ```
 
-服务端打印 `[accept]` 和 `[close]`，然后继续等待连接。使用 Ctrl+C 结束程序。
+脚本自行启动代理和临时后端，检查拒绝连接后服务继续、成功建连后才开启读事件、并发会话关闭后 fd 回收。当前不会收到 Echo 回包。
 
 ## VS Code 跳转到定义
 
@@ -44,19 +47,9 @@ python3 -c "import socket; s = socket.create_connection(('127.0.0.1', 8000)); pr
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 ```
 
-## 阶段 1 验证
+## 阶段 1 验证记录
 
-停止手动启动的服务器后，在项目根目录执行：
-
-```bash
-python3 tests/stage1_smoke.py
-```
-
-脚本验证接入后关闭、64 次分批并发连接、文件描述符回收、端口冲突、空闲 CPU 和退出后重启。测试需要 Python 3、Linux `/proc`，并使用 `127.0.0.1:8000`。
-
-已在 Ubuntu 24.04.1 / WSL1、G++ 13.3.0、CMake 3.28.3 下完成构建和检查，详见 [测试记录](tests/REPORT.md)。
-
-**当前环境限制：** 本机 WSL1 可复现设置 SO_REUSEADDR 后同地址重复监听，因此端口冲突测试标记为 SKIP，仍需在标准 Linux 或 WSL2 上复核。脚本只有在检测到 WSL1 且独立 Socket 探测复现异常时才跳过该项；其他环境仍严格检查绑定失败。
+`tests/stage1_smoke.py` 针对阶段 1 的“接入即关闭”版本，请勿用于当前程序。历史结果与 WSL1 端口冲突限制见 [测试记录](tests/REPORT.md)。
 
 ## 阅读顺序
 
@@ -71,9 +64,10 @@ main
   └── ProxyServer
         ├── init_listener：创建、设置、绑定并监听 Socket
         ├── init_epoll：创建 epoll，注册监听 Socket
-        ├── event_loop：等待事件并分发
-        ├── accept_clients：接入、记录并关闭客户端
-        └── close_resources：清理成员描述符
+        ├── event_loop：按端点 ID 分发事件
+        ├── start_session：创建会话并非阻塞连接后端
+        ├── handle_endpoint_event：确认连接结果、处理端点事件
+        └── close_session：注销端点、关闭两端并移除会话
 ```
 
 构造函数保存监听地址，run 初始化并进入事件循环，析构函数清理初始化失败或运行返回后持有的资源。阶段 1 未注册自定义退出信号处理，Ctrl+C 由默认信号行为终止进程并由系统回收描述符；优雅退出在阶段 6 完善。
@@ -87,13 +81,17 @@ epoll-tcp-proxy/
 ├── src/
 │   ├── main.cpp
 │   ├── proxy_server.h
-│   └── proxy_server.cpp
+│   ├── proxy_server.cpp
+│   ├── session.h / session.cpp
+│   └── buffer.h / buffer.cpp
 ├── docs/
 │   ├── 01-项目大纲.md
 │   ├── 02-项目框架.md
 │   └── 03-实现步骤.md
 ├── tests/
 │   ├── stage1_smoke.py
+│   ├── buffer_test.cpp
+│   ├── stage2_connect_smoke.py
 │   └── REPORT.md
 ├── config/                  # 预留：后续配置示例
 └── .gitignore

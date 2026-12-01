@@ -65,7 +65,7 @@ void test_empty_append_and_session() {
     buffer.consume(0);
     expect(!buffer.append("x", 1) && buffer.size() == 0, "zero limit rejects all data");
 
-    Session session(3);
+    Session session(1, Endpoint{1, -1}, Endpoint{2, -1}, 3);
     expect(session.to_upstream.remaining_capacity() == 3 &&
                session.to_client.remaining_capacity() == 3,
            "session applies the limit to each direction");

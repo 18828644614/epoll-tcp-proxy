@@ -8,13 +8,18 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <iostream>
 #include <utility>
 
 namespace {
 
-void log_system_error(const char* operation) {
-    const int error = errno;
+constexpr std::uint64_t listener_id = 0;
+constexpr std::uint16_t upstream_port = 9001;
+constexpr std::size_t buffer_limit = 64 * 1024;
+constexpr std::uint32_t closed_events = EPOLLERR | EPOLLHUP | EPOLLRDHUP;
+
+void log_system_error(const char* operation, int error = errno) {
     std::cerr << "[error] " << operation << ": " << std::strerror(error)
               << " (errno=" << error << ")\n";
 }
@@ -34,7 +39,7 @@ int ProxyServer::run() {
     }
 
     std::cout << "[listen] " << listen_ip_ << ':' << listen_port_
-              << " (epoll LT, accept and close)" << std::endl;
+              << " (epoll LT, upstream 127.0.0.1:" << upstream_port << ')' << std::endl;
     return event_loop();
 }
 
@@ -90,7 +95,7 @@ bool ProxyServer::init_epoll() {
 
     epoll_event event{};
     event.events = EPOLLIN;
-    event.data.fd = listen_fd_;
+    event.data.u64 = listener_id;
     if (::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, listen_fd_, &event) == -1) {
         log_system_error("epoll_ctl(ADD listener)");
         return false;
@@ -113,14 +118,17 @@ int ProxyServer::event_loop() {
         }
 
         for (int i = 0; i < count; ++i) {
-            if (events[i].data.fd != listen_fd_) {
+            const auto endpoint_id = events[i].data.u64;
+            const auto flags = events[i].events;
+            if (endpoint_id != listener_id) {
+                handle_endpoint_event(endpoint_id, flags);
                 continue;
             }
-            if ((events[i].events & (EPOLLERR | EPOLLHUP)) != 0) {
+            if ((flags & (EPOLLERR | EPOLLHUP)) != 0) {
                 std::cerr << "[error] Listening socket reported an error or hangup\n";
                 return EXIT_FAILURE;
             }
-            if ((events[i].events & EPOLLIN) != 0 && !accept_clients()) {
+            if ((flags & EPOLLIN) != 0 && !accept_clients()) {
                 return EXIT_FAILURE;
             }
         }
@@ -153,16 +161,144 @@ bool ProxyServer::accept_clients() {
                   << ntohs(client_address.sin_port) << " fd=" << client_fd
                   << std::endl;
 
-        // 阶段 1：只验证接入，阶段 2 再把客户端交给 Session。
-        if (::close(client_fd) == -1) {
-            log_system_error("close(client)");
-            return false;
-        }
-        std::cout << "[close] client fd=" << client_fd << std::endl;
+        start_session(client_fd);
     }
 }
 
+void ProxyServer::start_session(int client_fd) {
+    const auto id = next_session_id_++;
+    const Endpoint client{next_endpoint_id_++, client_fd};
+    const Endpoint upstream{next_endpoint_id_++, -1};
+    auto& session = sessions_.try_emplace(id, id, client, upstream, buffer_limit).first->second;
+
+    session.upstream.fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (session.upstream.fd == -1) {
+        log_system_error("socket(upstream)");
+        close_session(id, "upstream socket failed");
+        return;
+    }
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(upstream_port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const int result = ::connect(session.upstream.fd,
+                                 reinterpret_cast<const sockaddr*>(&address), sizeof(address));
+    if (result == -1 && errno != EINPROGRESS) {
+        log_system_error("connect(upstream)");
+        close_session(id, "upstream connect failed");
+        return;
+    }
+
+    if (!register_endpoint(session, EndpointRole::Client, EPOLLRDHUP) ||
+        !register_endpoint(session, EndpointRole::Upstream, EPOLLOUT | EPOLLRDHUP)) {
+        close_session(id, "endpoint registration failed");
+        return;
+    }
+
+    if (result == 0) {
+        on_upstream_connected(session);
+    }
+}
+
+bool ProxyServer::register_endpoint(const Session& session, EndpointRole role, std::uint32_t events) {
+    const auto& endpoint = role == EndpointRole::Client ? session.client : session.upstream;
+    if (!set_endpoint_events(EPOLL_CTL_ADD, endpoint, events)) {
+        return false;
+    }
+    registrations_.emplace(endpoint.id, Registration{session.id, role});
+    return true;
+}
+
+bool ProxyServer::set_endpoint_events(int operation, const Endpoint& endpoint, std::uint32_t events) {
+    epoll_event event{};
+    event.events = events;
+    event.data.u64 = endpoint.id;
+    if (::epoll_ctl(epoll_fd_, operation, endpoint.fd, &event) == -1) {
+        log_system_error(operation == EPOLL_CTL_ADD ? "epoll_ctl(ADD endpoint)" : "epoll_ctl(MOD endpoint)");
+        return false;
+    }
+    return true;
+}
+
+void ProxyServer::handle_endpoint_event(std::uint64_t endpoint_id, std::uint32_t events) {
+    const auto registration = registrations_.find(endpoint_id);
+    if (registration == registrations_.end()) {
+        return;  // Another event in this batch may have closed the session.
+    }
+    const auto [id, role] = registration->second;
+    auto& session = sessions_.at(id);
+
+    if (role == EndpointRole::Upstream && session.state == Session::State::Connecting &&
+        (events & (EPOLLOUT | closed_events)) != 0) {
+        int error = 0;
+        socklen_t length = sizeof(error);
+        if (::getsockopt(session.upstream.fd, SOL_SOCKET, SO_ERROR, &error, &length) == -1) {
+            log_system_error("getsockopt(SO_ERROR)");
+            close_session(id, "could not check upstream connect");
+            return;
+        }
+        if (error != 0) {
+            log_system_error("connect(upstream, SO_ERROR)", error);
+            close_session(id, "upstream connect failed");
+            return;
+        }
+        if (!on_upstream_connected(session)) {
+            return;
+        }
+    }
+
+    if ((events & closed_events) != 0) {
+        close_session(id, role == EndpointRole::Client ? "client disconnected" : "upstream disconnected");
+        return;
+    }
+
+    if (role == EndpointRole::Client && session.state == Session::State::Connected &&
+        (events & EPOLLIN) != 0) {
+        // Until relay is implemented, observe readiness once without consuming bytes.
+        if (!set_endpoint_events(EPOLL_CTL_MOD, session.client, EPOLLRDHUP)) {
+            close_session(id, "could not disable temporary client read interest");
+            return;
+        }
+        std::cout << "[client-ready] session=" << id << std::endl;
+    }
+}
+
+bool ProxyServer::on_upstream_connected(Session& session) {
+    if (!set_endpoint_events(EPOLL_CTL_MOD, session.upstream, EPOLLRDHUP) ||
+        !set_endpoint_events(EPOLL_CTL_MOD, session.client, EPOLLIN | EPOLLRDHUP)) {
+        close_session(session.id, "could not enable client reads");
+        return false;
+    }
+    session.state = Session::State::Connected;
+    std::cout << "[connected] session=" << session.id << std::endl;
+    return true;
+}
+
+void ProxyServer::close_session(std::uint64_t session_id, const char* reason) noexcept {
+    const auto entry = sessions_.find(session_id);
+    if (entry == sessions_.end()) {
+        return;
+    }
+    const auto& session = entry->second;
+    for (const auto endpoint : {session.client, session.upstream}) {
+        if (registrations_.erase(endpoint.id) != 0) {
+            if (::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, endpoint.fd, nullptr) == -1) {
+                log_system_error("epoll_ctl(DEL endpoint)");
+            }
+        }
+        if (endpoint.fd != -1) {
+            ::close(endpoint.fd);
+        }
+    }
+    sessions_.erase(entry);
+    std::cout << "[close] session=" << session_id << ' ' << reason << std::endl;
+}
+
 void ProxyServer::close_resources() noexcept {
+    while (!sessions_.empty()) {
+        close_session(sessions_.begin()->first, "server stopped");
+    }
     if (epoll_fd_ != -1) {
         ::close(epoll_fd_);
         epoll_fd_ = -1;
