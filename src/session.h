@@ -8,6 +8,7 @@
 struct Endpoint {
     std::uint64_t id;
     int fd;
+    std::uint32_t events = 0;
 };
 
 struct Session {

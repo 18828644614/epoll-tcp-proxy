@@ -2,7 +2,7 @@
 
 项目目标：使用 C++17、Linux Socket 和 epoll，完成可靠双向转发，再逐步加入背压、半关闭、超时回收和连接级负载均衡。
 
-> 当前状态：已完成阶段 2.2。代理监听 `127.0.0.1:8000`，为每个客户端非阻塞连接固定后端 `127.0.0.1:9001`，尚不转发数据。
+> 当前状态：已完成阶段 2。代理监听 `127.0.0.1:8000`，为每个客户端非阻塞连接固定后端 `127.0.0.1:9001`，以 epoll LT 双向转发数据。断开时暂时关闭整条会话，尚不支持半关闭后排空。
 
 ## 构建和启动
 
@@ -26,16 +26,16 @@ cd /mnt/e/MarkDown/epoll-tcp-proxy
 [listen] 127.0.0.1:8000 (epoll LT, upstream 127.0.0.1:9001)
 ```
 
-## 阶段 2.2 验证
+## 阶段 2 验证
 
 停止手动启动的代理和后端，确保 8000、9001 端口空闲。在 Linux 项目根目录执行：
 
 ```bash
 ctest --test-dir build --output-on-failure
-python3 tests/stage2_connect_smoke.py
+python3 tests/stage2_relay_smoke.py
 ```
 
-脚本自行启动代理和临时后端，检查拒绝连接后服务继续、成功建连后才开启读事件、并发会话关闭后 fd 回收。当前不会收到 Echo 回包。
+脚本使用 Python 3.9+，自行启动代理和临时 Echo 后端。它验证随机二进制分段传输、并发会话回包隔离、空闲连接不忙循环，以及后端拒绝连接后的恢复和 fd 回收。
 
 ## VS Code 跳转到定义
 
@@ -47,9 +47,11 @@ python3 tests/stage2_connect_smoke.py
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 ```
 
-## 阶段 1 验证记录
+## 早期阶段验证记录
 
 `tests/stage1_smoke.py` 针对阶段 1 的“接入即关闭”版本，请勿用于当前程序。历史结果与 WSL1 端口冲突限制见 [测试记录](tests/REPORT.md)。
+
+`tests/stage2_connect_smoke.py` 针对阶段 2.2 的“只建连、不转发”版本；当前版本使用转发测试。
 
 ## 阅读顺序
 
@@ -66,7 +68,8 @@ main
         ├── init_epoll：创建 epoll，注册监听 Socket
         ├── event_loop：按端点 ID 分发事件
         ├── start_session：创建会话并非阻塞连接后端
-        ├── handle_endpoint_event：确认连接结果、处理端点事件
+        ├── handle_endpoint_event：确认连接结果并推进双向读写
+        ├── update_interests：根据两方向缓冲区更新端点订阅
         └── close_session：注销端点、关闭两端并移除会话
 ```
 
@@ -92,6 +95,7 @@ epoll-tcp-proxy/
 │   ├── stage1_smoke.py
 │   ├── buffer_test.cpp
 │   ├── stage2_connect_smoke.py
+│   ├── stage2_relay_smoke.py
 │   └── REPORT.md
 ├── config/                  # 预留：后续配置示例
 └── .gitignore
@@ -113,7 +117,7 @@ ProxyServer：事件循环、会话管理、后端选择、超时、统计
 
 - [x] 建立项目目录、项目大纲、模块框架和实现步骤。
 - [x] 阶段 1：最小工程代码与环境内验证，端口冲突验收待标准 Linux / WSL2 复核。
-- [ ] 阶段 2：完成单后端、LT 模式双向转发。
+- [x] 阶段 2：完成单后端、LT 模式双向转发。
 - [ ] 阶段 3：完成半关闭、异常处理和资源回收。
 - [ ] 阶段 4：加入背压、容量限制和超时。
 - [ ] 阶段 5：加入轮询、最少连接数和运行统计。

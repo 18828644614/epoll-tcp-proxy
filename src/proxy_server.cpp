@@ -5,6 +5,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,62 @@ constexpr std::uint32_t closed_events = EPOLLERR | EPOLLHUP | EPOLLRDHUP;
 void log_system_error(const char* operation, int error = errno) {
     std::cerr << "[error] " << operation << ": " << std::strerror(error)
               << " (errno=" << error << ")\n";
+}
+
+bool would_block() {
+    return errno == EAGAIN || errno == EWOULDBLOCK;
+}
+
+enum class ReadResult { Data, NoData, Eof, Error };
+
+ReadResult read_into(int fd, Buffer& buffer) {
+    char bytes[16 * 1024];
+    const auto length = std::min(sizeof(bytes), buffer.remaining_capacity());
+    if (length == 0) {
+        return ReadResult::NoData;
+    }
+
+    ssize_t count;
+    do {
+        count = ::recv(fd, bytes, length, 0);
+    } while (count == -1 && errno == EINTR);
+
+    if (count > 0) {
+        if (!buffer.append(bytes, static_cast<std::size_t>(count))) {
+            return ReadResult::Error;
+        }
+        return ReadResult::Data;
+    }
+    if (count == 0) {
+        return ReadResult::Eof;
+    }
+    if (would_block()) {
+        return ReadResult::NoData;
+    }
+    log_system_error("recv");
+    return ReadResult::Error;
+}
+
+bool flush_to(int fd, Buffer& buffer) {
+    while (buffer.size() != 0) {
+        const auto count = ::send(fd, buffer.data(), buffer.size(), MSG_NOSIGNAL);
+        if (count > 0) {
+            buffer.consume(static_cast<std::size_t>(count));
+            continue;
+        }
+        if (count == 0) {
+            return false;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (would_block()) {
+            return true;  // Keep the unsent bytes for EPOLLOUT.
+        }
+        log_system_error("send");
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -201,8 +258,8 @@ void ProxyServer::start_session(int client_fd) {
     }
 }
 
-bool ProxyServer::register_endpoint(const Session& session, EndpointRole role, std::uint32_t events) {
-    const auto& endpoint = role == EndpointRole::Client ? session.client : session.upstream;
+bool ProxyServer::register_endpoint(Session& session, EndpointRole role, std::uint32_t events) {
+    auto& endpoint = role == EndpointRole::Client ? session.client : session.upstream;
     if (!set_endpoint_events(EPOLL_CTL_ADD, endpoint, events)) {
         return false;
     }
@@ -210,7 +267,10 @@ bool ProxyServer::register_endpoint(const Session& session, EndpointRole role, s
     return true;
 }
 
-bool ProxyServer::set_endpoint_events(int operation, const Endpoint& endpoint, std::uint32_t events) {
+bool ProxyServer::set_endpoint_events(int operation, Endpoint& endpoint, std::uint32_t events) {
+    if (operation == EPOLL_CTL_MOD && endpoint.events == events) {
+        return true;
+    }
     epoll_event event{};
     event.events = events;
     event.data.u64 = endpoint.id;
@@ -218,7 +278,25 @@ bool ProxyServer::set_endpoint_events(int operation, const Endpoint& endpoint, s
         log_system_error(operation == EPOLL_CTL_ADD ? "epoll_ctl(ADD endpoint)" : "epoll_ctl(MOD endpoint)");
         return false;
     }
+    endpoint.events = events;
     return true;
+}
+
+bool ProxyServer::update_interests(Session& session) {
+    const auto interests = [](const Buffer& incoming, const Buffer& outgoing) {
+        std::uint32_t events = EPOLLRDHUP;
+        if (incoming.remaining_capacity() != 0) {
+            events |= EPOLLIN;
+        }
+        if (outgoing.size() != 0) {
+            events |= EPOLLOUT;
+        }
+        return events;
+    };
+    return set_endpoint_events(EPOLL_CTL_MOD, session.client,
+                               interests(session.to_upstream, session.to_client)) &&
+           set_endpoint_events(EPOLL_CTL_MOD, session.upstream,
+                               interests(session.to_client, session.to_upstream));
 }
 
 void ProxyServer::handle_endpoint_event(std::uint64_t endpoint_id, std::uint32_t events) {
@@ -248,26 +326,44 @@ void ProxyServer::handle_endpoint_event(std::uint64_t endpoint_id, std::uint32_t
         }
     }
 
+    // Half-close and draining pending data on disconnect are handled in stage 3.
     if ((events & closed_events) != 0) {
         close_session(id, role == EndpointRole::Client ? "client disconnected" : "upstream disconnected");
         return;
     }
+    if (session.state != Session::State::Connected) {
+        return;
+    }
 
-    if (role == EndpointRole::Client && session.state == Session::State::Connected &&
-        (events & EPOLLIN) != 0) {
-        // Until relay is implemented, observe readiness once without consuming bytes.
-        if (!set_endpoint_events(EPOLL_CTL_MOD, session.client, EPOLLRDHUP)) {
-            close_session(id, "could not disable temporary client read interest");
+    const bool from_client = role == EndpointRole::Client;
+    const int fd = from_client ? session.client.fd : session.upstream.fd;
+    const int peer_fd = from_client ? session.upstream.fd : session.client.fd;
+    auto& incoming = from_client ? session.to_upstream : session.to_client;
+    auto& outgoing = from_client ? session.to_client : session.to_upstream;
+
+    if ((events & EPOLLIN) != 0) {
+        const auto result = read_into(fd, incoming);
+        if (result == ReadResult::Eof || result == ReadResult::Error) {
+            close_session(id, result == ReadResult::Eof ? "peer EOF" : "relay read failed");
             return;
         }
-        std::cout << "[client-ready] session=" << id << std::endl;
+        if (result == ReadResult::Data && !flush_to(peer_fd, incoming)) {
+            close_session(id, "relay write failed");
+            return;
+        }
+    }
+    if ((events & EPOLLOUT) != 0 && !flush_to(fd, outgoing)) {
+        close_session(id, "relay write failed");
+        return;
+    }
+    if (!update_interests(session)) {
+        close_session(id, "could not update relay interests");
     }
 }
 
 bool ProxyServer::on_upstream_connected(Session& session) {
-    if (!set_endpoint_events(EPOLL_CTL_MOD, session.upstream, EPOLLRDHUP) ||
-        !set_endpoint_events(EPOLL_CTL_MOD, session.client, EPOLLIN | EPOLLRDHUP)) {
-        close_session(session.id, "could not enable client reads");
+    if (!update_interests(session)) {
+        close_session(session.id, "could not enable relay interests");
         return false;
     }
     session.state = Session::State::Connected;

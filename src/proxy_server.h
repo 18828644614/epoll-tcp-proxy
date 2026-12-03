@@ -30,8 +30,9 @@ private:
     int event_loop();
     bool accept_clients();
     void start_session(int client_fd);
-    bool register_endpoint(const Session& session, EndpointRole role, std::uint32_t events);
-    bool set_endpoint_events(int operation, const Endpoint& endpoint, std::uint32_t events);
+    bool register_endpoint(Session& session, EndpointRole role, std::uint32_t events);
+    bool set_endpoint_events(int operation, Endpoint& endpoint, std::uint32_t events);
+    bool update_interests(Session& session);
     void handle_endpoint_event(std::uint64_t endpoint_id, std::uint32_t events);
     bool on_upstream_connected(Session& session);
     void close_session(std::uint64_t session_id, const char* reason) noexcept;
